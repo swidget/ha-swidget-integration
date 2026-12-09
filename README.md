@@ -12,6 +12,38 @@ Home Assistant custom integration for [Swidget](https://swidget.com) smart home 
   - Switches
   - Dimmers
   - Timer switches
+  - Panasonic ERV / fan controllers (FV-05/15/20, Intelli-Balance IB150/IB160)
+
+ERV models expose different sensor complements (e.g. an IB150 without an indoor
+temperature sensor still declares `indoors` in its summary). The firmware reports
+an absent or currently unreadable sensor as `127` (`0x7F`) or `255` (`0xFF`) — this
+also happens to all temperature readings while the ERV is off/standby. The
+integration shows the entity as unavailable instead of publishing the sentinel as
+127 °C / 255 %.
+
+Beyond the core controls, the ERV surface includes duty-cycle control, child
+lock, power averages, Wi-Fi diagnostics (SNR / ping / packet loss), device
+automations visibility, restart/identify/factory-reset buttons, and the
+firmware's advanced configuration flags (LED, reporting, power save, logging,
+timezone/location, and device name). Diagnostics and rarely-used configuration
+entities are registry-disabled by default; enable them from the entity settings
+when needed.
+
+### Advanced: raw commands
+
+`swidget.send_raw` sends a raw passthrough command to a host component:
+
+```yaml
+action: swidget.send_raw
+data:
+  device_id: <device registry id>
+  command: "C,G,6"
+  # component: "0"   # optional; defaults to the first component with raw
+```
+
+This reaches appliance commands the high-level API does not expose. Treat it as
+a diagnostic escape hatch — malformed commands can leave the appliance in an
+unexpected state.
 
 ## Installation
 

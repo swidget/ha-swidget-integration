@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import logging
 
+import voluptuous as vol
 from swidget import SwidgetException
 from swidget.discovery import discover_single
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.const import ATTR_DEVICE_ID, CONF_HOST
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 
 from .const import (
@@ -25,9 +27,79 @@ from .coordinator import SwidgetDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+SERVICE_SEND_RAW = "send_raw"
+SERVICE_SEND_RAW_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_DEVICE_ID): cv.string,
+        vol.Required("command"): cv.string,
+        vol.Optional("component"): cv.string,
+    }
+)
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    """Register the advanced raw-passthrough service once."""
+    if hass.services.has_service(DOMAIN, SERVICE_SEND_RAW):
+        return
+
+    async def _async_send_raw(call: ServiceCall) -> None:
+        device_entry = dr.async_get(hass).async_get(call.data[ATTR_DEVICE_ID])
+        if device_entry is None:
+            raise ServiceValidationError("Unknown Swidget device")
+
+        coordinator: SwidgetDataUpdateCoordinator | None = None
+        for entry_id in device_entry.config_entries:
+            coordinator = hass.data.get(DOMAIN, {}).get(entry_id)
+            if coordinator is not None:
+                break
+        if coordinator is None:
+            raise ServiceValidationError("Swidget device is not loaded")
+
+        host = coordinator.device.assemblies.get("host")
+        if host is None:
+            raise ServiceValidationError("Swidget device has no host assembly")
+
+        component_id = call.data.get("component")
+        if component_id is None:
+            component_id = next(
+                (
+                    cid
+                    for cid, component in host.components.items()
+                    if "raw" in component.functions
+                ),
+                None,
+            )
+        component = host.components.get(component_id) if component_id else None
+        if component is None or "raw" not in component.functions:
+            raise ServiceValidationError(
+                "Selected component does not expose the raw function"
+            )
+
+        await coordinator.device.send_command(
+            assembly="host",
+            component=component_id,
+            function="raw",
+            command={"cmd": call.data["command"]},
+        )
+        await coordinator.async_request_refresh()
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SEND_RAW,
+        _async_send_raw,
+        schema=SERVICE_SEND_RAW_SCHEMA,
+    )
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register integration-level services."""
+    _async_register_services(hass)
+    return True
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Swidget from a config entry."""
+    _async_register_services(hass)
     try:
         device = await discover_single(
             host=entry.data[CONF_HOST],

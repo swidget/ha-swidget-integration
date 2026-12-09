@@ -17,6 +17,7 @@ PLATFORMS: Final[list[Platform]] = [
     Platform.SELECT,
     Platform.SENSOR,
     Platform.SWITCH,
+    Platform.TEXT,
     Platform.UPDATE,
 ]
 
@@ -49,14 +50,17 @@ ELITE_PLUS_FAN_MODEL_CODES: Final[frozenset[str]] = frozenset(
     {"6040", "7040", "8040"}
 )
 
-# The BalancedHome Elite (top/side ports) — the one ERV variant that
-# also lacks an *indoor temperature* sensor (bench-verified: the unit
-# answers every indoor-temp query with the "no reading" code, so the
-# sensor entity would never leave Unavailable). Sensor complement by
-# variant: Elite Plus units carry all four indoor/outdoor temp +
-# humidity sensors; the Intelli-Balance Elite has both temperature
-# sensors but no humidity; the BalancedHome Elite has only the
-# outdoor temperature sensor.
+# The BalancedHome Elite (top/side ports) — known to lack an *indoor
+# temperature* sensor (bench-verified: the unit answers every
+# indoor-temp query with the 0x7F "no reading" code, so the sensor
+# entity would never leave Unavailable). Sensor complement varies by
+# model *and* fitted sensor modules, so this set only suppresses the
+# entity on variants that can never carry it; the generic sentinel
+# handling in sensor.py covers the rest at runtime. Bench-verified
+# complements so far: the Intelli-Balance Elite (9040) has both
+# temperature sensors but no humidity; an IB150 Elite Plus (8040) that
+# reports no indoor sensor still exposes outdoor temp + humidity, but
+# answers indoor temp with 0x7F and omits indoor humidity.
 BALANCEDHOME_ELITE_FAN_MODEL_CODES: Final[frozenset[str]] = frozenset(
     {"4040", "5040"}
 )

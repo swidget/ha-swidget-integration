@@ -19,10 +19,92 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .config_helpers import config_payload, get_config_path
 from .const import DOMAIN, ELITE_PLUS_FAN_MODEL_CODES
 from .controls import numbered_name
 from .coordinator import SwidgetDataUpdateCoordinator
 from .entity import SwidgetEntity
+
+
+@dataclass(frozen=True)
+class _ConfigNumber:
+    """A numeric leaf in ``device_config``."""
+
+    path: tuple[str, ...]
+    name: str
+    uid_suffix: str
+    icon: str
+    lo: float
+    hi: float
+    step: float = 1
+    unit: str | None = None
+    device_class: NumberDeviceClass | None = None
+    default_enabled: bool = False
+    float_value: bool = False
+
+
+_ROOT_CONFIG_NUMBERS: tuple[_ConfigNumber, ...] = (
+    _ConfigNumber(
+        ("led", "brightness"),
+        "Status LED brightness",
+        "led_brightness",
+        "mdi:led-on",
+        0,
+        100,
+        unit=PERCENTAGE,
+        default_enabled=True,
+    ),
+    _ConfigNumber(
+        ("device", "uploadBatchTime"),
+        "Upload batch interval",
+        "upload_batch_time",
+        "mdi:timer-upload-outline",
+        0,
+        86400,
+        unit=UnitOfTime.SECONDS,
+    ),
+    _ConfigNumber(
+        ("loc", "lat"),
+        "Device latitude",
+        "device_latitude",
+        "mdi:latitude",
+        -90,
+        90,
+        step=0.000001,
+        float_value=True,
+    ),
+    _ConfigNumber(
+        ("loc", "lng"),
+        "Device longitude",
+        "device_longitude",
+        "mdi:longitude",
+        -180,
+        180,
+        step=0.000001,
+        float_value=True,
+    ),
+)
+
+_COMPONENT_CONFIG_NUMBERS: tuple[_ConfigNumber, ...] = (
+    _ConfigNumber(
+        ("defaultTimer",),
+        "Default timer",
+        "default_timer",
+        "mdi:timer-outline",
+        0,
+        255,
+        unit=UnitOfTime.MINUTES,
+        default_enabled=True,
+    ),
+    _ConfigNumber(
+        ("log_rate",),
+        "Log rate",
+        "log_rate",
+        "mdi:math-log",
+        0,
+        1_000_000,
+    ),
+)
 
 # Sliding the entity to its rightmost position (FORCE_ON_SENTINEL)
 # sends the device's "force permanent on" magic value (level 255),
@@ -56,6 +138,10 @@ async def async_setup_entry(
                 entities.append(
                     SwidgetTimerDurationNumber(coordinator, component_id)
                 )
+            if "dutyCycle" in component.functions:
+                entities.append(
+                    SwidgetFanDutyCycleNumber(coordinator, component_id)
+                )
             # Balancing offset is a persisted config field; gate on the
             # firmware actually carrying it.
             config = device.device_config.config if device.device_config else {}
@@ -82,8 +168,145 @@ async def async_setup_entry(
                             coordinator, component_id, threshold
                         )
                     )
+            for cfg in _COMPONENT_CONFIG_NUMBERS:
+                if cfg.path[0] in component_config:
+                    entities.append(
+                        SwidgetConfigNumber(
+                            coordinator,
+                            ("host", "components", component_id, *cfg.path),
+                            cfg,
+                        )
+                    )
+
+    root_config = device.device_config.config if device.device_config else {}
+    for cfg in _ROOT_CONFIG_NUMBERS:
+        if get_config_path(root_config, cfg.path) is not None:
+            entities.append(SwidgetConfigNumber(coordinator, cfg.path, cfg))
 
     async_add_entities(entities)
+
+
+class SwidgetConfigNumber(SwidgetEntity, NumberEntity):
+    """Generic numeric ``device_config`` leaf."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_mode = NumberMode.BOX
+
+    def __init__(
+        self,
+        coordinator: SwidgetDataUpdateCoordinator,
+        path: tuple[str, ...],
+        cfg: _ConfigNumber,
+    ) -> None:
+        """Initialize a generic config-number entity."""
+        super().__init__(coordinator)
+        self._path = path
+        self._cfg = cfg
+        self._attr_name = cfg.name
+        self._attr_icon = cfg.icon
+        self._attr_native_min_value = cfg.lo
+        self._attr_native_max_value = cfg.hi
+        self._attr_native_step = cfg.step
+        self._attr_native_unit_of_measurement = cfg.unit
+        self._attr_device_class = cfg.device_class
+        self._attr_entity_registry_enabled_default = cfg.default_enabled
+        component_id = (
+            path[2]
+            if len(path) > 2 and path[0] == "host" and path[1] == "components"
+            else None
+        )
+        suffix = f"_{component_id}" if component_id else ""
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}_{cfg.uid_suffix}{suffix}"
+        )
+
+    def _config_value(self) -> float | int | None:
+        value = get_config_path(
+            self.coordinator.device.device_config.config, self._path
+        )
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._config_value() is not None
+
+    @property
+    def native_value(self) -> float | int | None:
+        return self._config_value()
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Persist the chosen value to the device config."""
+        stored: float | int = value if self._cfg.float_value else int(value)
+        await self.coordinator.async_apply_device_config(
+            config_payload(self._path, stored)
+        )
+
+
+class SwidgetFanDutyCycleNumber(SwidgetEntity, NumberEntity):
+    """Duty-cycle duration for intermittent ERV operation.
+
+    Firmware stores this as a uint8 ``minutes`` value on the
+    ``dutyCycle`` function (the SDK's ``set_duty_cycle`` sends the same
+    shape). The sensor of the same name reports the live value; this
+    entity is the control.
+    """
+
+    _attr_icon = "mdi:timer-sync-outline"
+    _attr_mode = NumberMode.BOX
+    _attr_native_min_value = 0
+    _attr_native_max_value = 255
+    _attr_native_step = 1
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
+
+    def __init__(
+        self, coordinator: SwidgetDataUpdateCoordinator, component_id: str
+    ) -> None:
+        """Initialize the duty-cycle number."""
+        super().__init__(coordinator)
+        self._component_id = component_id
+        self._attr_name = numbered_name(
+            coordinator.device, "fan_duty_cycle", "Duty cycle setting"
+        )
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}"
+            f"_host_{component_id}_duty_cycle"
+        )
+
+    def _minutes(self) -> int | None:
+        try:
+            value = (
+                self.coordinator.device.assemblies["host"]
+                .components[self._component_id]
+                .functions.get("dutyCycle")
+            )
+        except (KeyError, AttributeError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        try:
+            return int(value.get("minutes") or 0)
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._minutes() is not None
+
+    @property
+    def native_value(self) -> int | None:
+        return self._minutes()
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Write the duty-cycle minutes to the fan."""
+        await self.coordinator.device.send_command(
+            assembly="host",
+            component=self._component_id,
+            function="dutyCycle",
+            command={"minutes": int(value)},
+        )
+        await self.coordinator.async_request_refresh()
 
 
 class SwidgetTimerDurationNumber(SwidgetEntity, NumberEntity):

@@ -1,0 +1,32 @@
+send_raw:
+  name: Send raw command
+  description: >-
+    Send a raw passthrough command to a Swidget host component. This is
+    an advanced/diagnostic escape hatch for appliance commands the
+    high-level API does not expose; malformed commands can put the
+    appliance in an unexpected state.
+  fields:
+    device_id:
+      name: Device
+      description: The Swidget device to send the command to.
+      required: true
+      selector:
+        device:
+          integration: swidget
+    component:
+      name: Component
+      description: >-
+        Host component id. Defaults to the first component that exposes
+        the raw function.
+      required: false
+      example: "0"
+      selector:
+        text:
+    command:
+      name: Command
+      description: Raw command string passed through to the appliance link.
+      required: true
+      example: "C,G,6"
+      selector:
+        text:
+          multiline: true

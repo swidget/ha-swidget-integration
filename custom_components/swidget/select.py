@@ -1067,11 +1067,25 @@ class SwidgetFanTierCfmSelect(SwidgetEntity, SelectEntity):
         return max_cfm if max_cfm > 0 else _TIER_CFM_FALLBACK_MAX
 
     def _values(self) -> list[int]:
-        """Return the pickable CFM steps (10s up to and incl. maxCFM)."""
+        """Return the pickable CFM steps (10s up to and incl. maxCFM).
+
+        The stored value is always offered, even when it isn't on a
+        10-CFM step. Installers do set odd values (an IB150 here has
+        highSa/highEa = 66), and omitting the entity's own current
+        value makes it show "unknown" instead of the configured
+        airflow. Keeping it in the list also means opening the dropdown
+        and leaving it alone doesn't rewrite the config.
+        """
         max_cfm = self._max_cfm()
         values = list(range(10, max_cfm + 1, 10))
-        if values[-1] != max_cfm:
+        if not values:
+            values = [max_cfm]
+        elif values[-1] != max_cfm:
             values.append(max_cfm)
+        current = self._config_value()
+        if current is not None and 0 < current < 256 and current not in values:
+            values.append(current)
+            values.sort()
         return values
 
     @property

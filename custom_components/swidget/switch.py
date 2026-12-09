@@ -17,6 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .config_helpers import config_payload, get_config_path
 from .const import (
     DOMAIN,
     ELITE_PLUS_FAN_MODEL_CODES,
@@ -25,6 +26,91 @@ from .const import (
 from .controls import numbered_name
 from .coordinator import SwidgetDataUpdateCoordinator
 from .entity import SwidgetEntity
+
+
+@dataclass(frozen=True)
+class _ConfigFlag:
+    """A boolean/int 0-1 leaf in ``device_config``."""
+
+    path: tuple[str, ...]
+    name: str
+    uid_suffix: str
+    icon: str
+    default_enabled: bool = False
+
+
+_ROOT_CONFIG_FLAGS: tuple[_ConfigFlag, ...] = (
+    _ConfigFlag(
+        ("device", "proactiveReporting"),
+        "Proactive reporting",
+        "proactive_reporting",
+        "mdi:cloud-upload",
+    ),
+    _ConfigFlag(
+        ("reporter", "stateUpdates"),
+        "Cloud state updates",
+        "state_updates",
+        "mdi:cloud-sync",
+    ),
+    _ConfigFlag(
+        ("updater", "autoUpdate"),
+        "Automatic firmware updates",
+        "auto_update",
+        "mdi:update",
+        default_enabled=True,
+    ),
+    _ConfigFlag(
+        ("op", "logging"),
+        "Device logging",
+        "device_logging",
+        "mdi:math-log",
+    ),
+    _ConfigFlag(
+        ("op", "powerSave"),
+        "Power save",
+        "power_save",
+        "mdi:leaf",
+    ),
+    _ConfigFlag(
+        ("op", "button_factory_reset"),
+        "Button factory reset",
+        "button_factory_reset",
+        "mdi:gesture-tap-button",
+    ),
+    _ConfigFlag(
+        ("led", "lightSuppress"),
+        "Status LED disabled",
+        "led_suppress",
+        "mdi:led-off",
+    ),
+    _ConfigFlag(
+        ("led", "lightInverse"),
+        "Status LED inverted",
+        "led_inverse",
+        "mdi:led-outline",
+    ),
+)
+
+_COMPONENT_CONFIG_FLAGS: tuple[_ConfigFlag, ...] = (
+    _ConfigFlag(
+        ("multispeed",),
+        "Multi-speed",
+        "multispeed",
+        "mdi:speedometer",
+    ),
+    _ConfigFlag(
+        ("singlePole",),
+        "Single pole",
+        "single_pole",
+        "mdi:light-switch",
+    ),
+    _ConfigFlag(
+        ("spInvert",),
+        "Single pole inverted",
+        "single_pole_invert",
+        "mdi:light-switch",
+    ),
+)
 
 
 async def async_setup_entry(
@@ -97,6 +183,21 @@ async def async_setup_entry(
                 entities.append(
                     SwidgetFanBalancingSwitch(coordinator, component_id)
                 )
+            toggle_config = component_config.get("toggle")
+            if isinstance(toggle_config, dict) and "lock" in toggle_config:
+                entities.append(
+                    SwidgetToggleLockSwitch(coordinator, component_id)
+                )
+            for flag in _COMPONENT_CONFIG_FLAGS:
+                if flag.path[0] in component_config:
+                    entities.append(
+                        SwidgetConfigFlagSwitch(
+                            coordinator,
+                            ("host", "components", component_id, *flag.path),
+                            flag,
+                        )
+                    )
+
             for bound in _FAN_BOUND_SWITCHES:
                 if bound.config_key in component_config:
                     entities.append(
@@ -111,6 +212,10 @@ async def async_setup_entry(
                     entities.append(
                         SwidgetFanConfigFlagSwitch(coordinator, component_id, flag)
                     )
+
+    for flag in _ROOT_CONFIG_FLAGS:
+        if get_config_path(config, flag.path) is not None:
+            entities.append(SwidgetConfigFlagSwitch(coordinator, flag.path, flag))
 
     if device.insert_type == InsertType.USB:
         entities.append(SwidgetUsbInsertSwitch(coordinator))
@@ -632,6 +737,141 @@ _FAN_CONFIG_FLAG_SWITCHES: tuple[_FanConfigFlag, ...] = (
         elite_plus_only=True,
     ),
 )
+
+
+class SwidgetConfigFlagSwitch(SwidgetEntity, SwitchEntity):
+    """Generic 0/1 config leaf, advanced and registry-disabled by default."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self,
+        coordinator: SwidgetDataUpdateCoordinator,
+        path: tuple[str, ...],
+        flag: _ConfigFlag,
+    ) -> None:
+        """Initialize a generic config-flag switch."""
+        super().__init__(coordinator)
+        self._path = path
+        self._flag = flag
+        self._attr_name = flag.name
+        self._attr_icon = flag.icon
+        self._attr_entity_registry_enabled_default = flag.default_enabled
+        component_id = (
+            path[2]
+            if len(path) > 2 and path[0] == "host" and path[1] == "components"
+            else None
+        )
+        suffix = f"_{component_id}" if component_id else ""
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}_{flag.uid_suffix}{suffix}"
+        )
+
+    def _config_value(self) -> int | bool | None:
+        value = get_config_path(
+            self.coordinator.device.device_config.config, self._path
+        )
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value
+        return None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._config_value() is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        value = self._config_value()
+        return None if value is None else bool(value)
+
+    async def _write(self, enabled: bool) -> None:
+        # Preserve the leaf's existing JSON type: some firmware blocks
+        # are real booleans, others are 0/1 ints.
+        current = self._config_value()
+        value: bool | int
+        if isinstance(current, bool):
+            value = enabled
+        else:
+            value = 1 if enabled else 0
+        await self.coordinator.async_apply_device_config(
+            config_payload(self._path, value)
+        )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Enable the config flag."""
+        await self._write(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Disable the config flag."""
+        await self._write(False)
+
+
+class SwidgetToggleLockSwitch(SwidgetEntity, SwitchEntity):
+    """Child lock for a host toggle (``toggle.lock``).
+
+    The firmware stores the state as the string ``locked``/``unlocked``
+    rather than a 0/1 flag, so this cannot use the generic config-flag
+    switch.
+    """
+
+    _attr_name = "Child lock"
+    _attr_icon = "mdi:lock"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(
+        self, coordinator: SwidgetDataUpdateCoordinator, component_id: str
+    ) -> None:
+        """Initialize the child-lock switch."""
+        super().__init__(coordinator)
+        self._component_id = component_id
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}"
+            f"_host_{component_id}_toggle_lock"
+        )
+
+    def _config_value(self) -> str | None:
+        device_config = self.coordinator.device.device_config
+        if device_config is None:
+            return None
+        try:
+            value = device_config.config["host"]["components"][
+                self._component_id
+            ]["toggle"]["lock"]
+        except (KeyError, TypeError):
+            return None
+        return str(value) if value is not None else None
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._config_value() is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        value = self._config_value()
+        return None if value is None else value == "locked"
+
+    async def _write(self, locked: bool) -> None:
+        await self.coordinator.async_apply_device_config(
+            {
+                "host": {
+                    "components": {
+                        self._component_id: {
+                            "toggle": {"lock": "locked" if locked else "unlocked"}
+                        }
+                    }
+                }
+            }
+        )
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Lock the physical controls."""
+        await self._write(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Unlock the physical controls."""
+        await self._write(False)
 
 
 class SwidgetFanConfigFlagSwitch(SwidgetEntity, SwitchEntity):

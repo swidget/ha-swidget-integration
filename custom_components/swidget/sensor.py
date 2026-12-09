@@ -28,6 +28,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .config_helpers import get_config_path
 from .const import (
     BALANCEDHOME_ELITE_FAN_MODEL_CODES,
     DOMAIN,
@@ -35,6 +36,17 @@ from .const import (
 )
 from .coordinator import SwidgetDataUpdateCoordinator
 from .entity import SwidgetEntity
+
+# ERV firmware reports a sensor it cannot currently answer as an
+# all-bits-set byte. That covers both a sensor the model doesn't carry
+# and the ERV being off/standby (both temperature fields plus outdoor
+# humidity go to 127/absent when the appliance stops answering).
+# Depending on the field's signedness it arrives as 127 (0x7F) or 255
+# (0xFF), and neither is a physical temperature or humidity reading.
+# Bench-verified on an IB150 Elite Plus (code 8040). Displaying the
+# sentinel as 127 °C / 255 % would both lie on the dashboard and
+# pollute long-term statistics.
+NO_READING_SENTINELS: frozenset[int] = frozenset({127, 255})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -76,8 +88,16 @@ class SwidgetHostSensorDescription(SensorEntityDescription):
     # a "recirculating" sentinel — displaying it as 255 CFM would both
     # lie on the dashboard and pollute long-term statistics, and
     # Unavailable (vs Unknown) conveys that the reading cannot exist
-    # in the unit's current mode.
+    # in the unit's current mode. ERV temperature and humidity sensors
+    # use the same all-bits-set convention for "no reading" (see
+    # NO_READING_SENTINELS).
     sentinel_values: frozenset[int] = frozenset()
+    # Synthetic value to report while the ERV is off. Firmware keeps
+    # the last mode/speed string in the datapoint even though the unit
+    # isn't running, so the raw reading is stale; the mode/speed selects
+    # already mask it as "standby"/"off" (see select.py's
+    # _fan_in_standby) and the sensors should agree.
+    standby_value: str | None = None
     # Attached-unit model codes (summary ``code``) that declare the
     # function in their summary but don't actually carry the sensor —
     # the entity is skipped rather than created permanently
@@ -208,6 +228,7 @@ HOST_FAN_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         function="mode",
         field=None,
         name="Mode",
+        standby_value="standby",
     ),
     SwidgetHostSensorDescription(
         key="fan_status",
@@ -239,6 +260,7 @@ HOST_FAN_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         function="speed",
         field=None,
         name="Speed",
+        standby_value="off",
     ),
     SwidgetHostSensorDescription(
         key="fan_error",
@@ -277,6 +299,7 @@ HOST_FAN_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         suggested_display_precision=1,
+        sentinel_values=NO_READING_SENTINELS,
         # The BalancedHome Elite declares ``indoors`` but carries only
         # the outdoor temperature sensor.
         not_model_codes=BALANCEDHOME_ELITE_FAN_MODEL_CODES,
@@ -290,6 +313,7 @@ HOST_FAN_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
         suggested_display_precision=1,
+        sentinel_values=NO_READING_SENTINELS,
         # Only the Elite Plus ERVs carry humidity sensors.
         not_model_codes=ELITE_FAN_MODEL_CODES,
     ),
@@ -302,6 +326,7 @@ HOST_FAN_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         suggested_display_precision=1,
+        sentinel_values=NO_READING_SENTINELS,
     ),
     SwidgetHostSensorDescription(
         key="outdoor_humidity",
@@ -312,6 +337,7 @@ HOST_FAN_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
         suggested_display_precision=1,
+        sentinel_values=NO_READING_SENTINELS,
         # Only the Elite Plus ERVs carry humidity sensors.
         not_model_codes=ELITE_FAN_MODEL_CODES,
     ),
@@ -378,6 +404,61 @@ HOST_POWER_SENSOR_DESCRIPTIONS: tuple[SwidgetHostSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfPower.WATT,
         suggested_display_precision=1,
     ),
+    SwidgetHostSensorDescription(
+        key="power_avg",
+        function="power",
+        field="avg",
+        name="Average power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=1,
+    ),
+    SwidgetHostSensorDescription(
+        key="power_avg_on",
+        function="power",
+        field="avgOn",
+        name="Average power while on",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=1,
+    ),
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class SwidgetDiagnosticSensorDescription(SensorEntityDescription):
+    """One numeric field out of a coordinator-held diagnostic snapshot."""
+
+    field: str
+
+
+CONNECTION_DIAGNOSTIC_SENSORS: tuple[SwidgetDiagnosticSensorDescription, ...] = (
+    SwidgetDiagnosticSensorDescription(
+        key="snr",
+        field="snr",
+        name="Signal-to-noise ratio",
+        native_unit_of_measurement="dB",
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+    ),
+    SwidgetDiagnosticSensorDescription(
+        key="ping_avg_ms",
+        field="ping_avg_ms",
+        name="Ping average",
+        native_unit_of_measurement=UnitOfTime.MILLISECONDS,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+    ),
+    SwidgetDiagnosticSensorDescription(
+        key="packet_loss_pct",
+        field="packet_loss_pct",
+        name="Packet loss",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+    ),
 )
 
 
@@ -393,7 +474,18 @@ async def async_setup_entry(
         SwidgetInsertTypeSensor(coordinator),
         SwidgetRssiSensor(coordinator),
         SwidgetIpAddressSensor(coordinator),
+        SwidgetAutomationsSensor(coordinator),
+        SwidgetInsertSelfDiagSensor(coordinator),
     ]
+    entities.extend(
+        SwidgetConnectionDiagnosticSensor(coordinator, description)
+        for description in CONNECTION_DIAGNOSTIC_SENSORS
+    )
+    config = (
+        coordinator.device.device_config.config
+        if coordinator.device.device_config
+        else {}
+    )
     # One sensor per component on each assembly so the function list for
     # each component is visible directly on the device page (the state)
     # rather than buried under attributes.
@@ -460,6 +552,29 @@ async def async_setup_entry(
                             coordinator, component_id, description
                         )
                     )
+            entities.append(
+                SwidgetFanInfoSensor(
+                    coordinator, component_id, "max_cfm", "Max CFM"
+                )
+            )
+            entities.append(
+                SwidgetFanInfoSensor(
+                    coordinator, component_id, "model_code", "Model code"
+                )
+            )
+            component_config = (
+                config.get("host", {}).get("components", {}).get(component_id, {})
+            )
+            if "model" in component_config:
+                entities.append(
+                    SwidgetConfigValueSensor(
+                        coordinator,
+                        ("host", "components", component_id, "model"),
+                        "Model setting",
+                        "model_setting",
+                        "mdi:chip",
+                    )
+                )
     # Host power sensors. Any component that declares the ``power``
     # function gets the trio (current / today's average / average-on).
     # Duplex outlets declare ``power`` on both sockets — including the
@@ -495,6 +610,8 @@ async def async_setup_entry(
                         coordinator, component_id, description, name_suffix
                     )
                 )
+    if host is not None:
+        entities.append(SwidgetHostErrorSensor(coordinator))
     async_add_entities(entities)
 
 
@@ -627,6 +744,26 @@ class SwidgetHostFunctionSensor(SwidgetEntity, SensorEntity):
         except (KeyError, AttributeError):
             return None
 
+    def _component_functions(self) -> dict | None:
+        """Return the whole function dict for this host component."""
+        try:
+            functions = (
+                self.coordinator.device.assemblies["host"]
+                .components[self._component_id]
+                .functions
+            )
+        except (KeyError, AttributeError):
+            return None
+        return functions if isinstance(functions, dict) else None
+
+    def _fan_is_off(self) -> bool:
+        """Return True when the host toggle reports the ERV off."""
+        functions = self._component_functions()
+        if functions is None:
+            return False
+        toggle = functions.get("toggle")
+        return isinstance(toggle, dict) and toggle.get("state") == "off"
+
     def _sentinel_active(self) -> bool:
         """Return True while the field reports a declared sentinel."""
         if not self.entity_description.sentinel_values:
@@ -650,6 +787,13 @@ class SwidgetHostFunctionSensor(SwidgetEntity, SensorEntity):
         # outranks a description default.
         if self._sentinel_active():
             return False
+        # A synthetic standby value is always reportable, even if the
+        # firmware omitted the raw function while the unit is off.
+        if (
+            self.entity_description.standby_value is not None
+            and self._fan_is_off()
+        ):
+            return True
         # When the description supplies a default we're always able to
         # report *something* (the default), even if the firmware has
         # omitted the function or field — surface that as available so
@@ -676,6 +820,13 @@ class SwidgetHostFunctionSensor(SwidgetEntity, SensorEntity):
     @property
     def native_value(self) -> float | int | str | None:
         default = self.entity_description.default_value
+        # Mask the stale mode/speed string while the ERV is off, matching
+        # the synthetic "standby"/"off" options in select.py.
+        if (
+            self.entity_description.standby_value is not None
+            and self._fan_is_off()
+        ):
+            return self.entity_description.standby_value
         value = self._function_value()
         if value is None:
             return default
@@ -699,6 +850,16 @@ class SwidgetHostFunctionSensor(SwidgetEntity, SensorEntity):
                 return default
             return field_value
         return default
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object] | None:
+        """Expose the stale raw mode/speed while showing synthetic standby."""
+        if self.entity_description.standby_value is None or not self._fan_is_off():
+            return None
+        value = self._function_value()
+        if isinstance(value, str):
+            return {"reported_value": value}
+        return None
 
 
 class SwidgetHostPowerSensor(SwidgetHostFunctionSensor):
@@ -835,6 +996,249 @@ class SwidgetIpAddressSensor(SwidgetEntity, SensorEntity):
     def native_value(self) -> str | None:
         """Return the device's current IP address."""
         return getattr(self.coordinator.device, "ip_address", None) or None
+
+
+class SwidgetConnectionDiagnosticSensor(SwidgetEntity, SensorEntity):
+    """One Wi-Fi diagnostic from ``connection.diagnostics``.
+
+    The SDK only retains RSSI, so the coordinator fetches the raw state
+    on its slow extras cadence. Disabled by default: these are
+    troubleshooting signals, not normal dashboard sensors.
+    """
+
+    entity_description: SwidgetDiagnosticSensorDescription
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_icon = "mdi:wifi-cog"
+
+    def __init__(
+        self,
+        coordinator: SwidgetDataUpdateCoordinator,
+        description: SwidgetDiagnosticSensorDescription,
+    ) -> None:
+        """Initialize a connection diagnostic sensor."""
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}_connection_{description.key}"
+        )
+
+    def _value(self) -> float | int | None:
+        value = self.coordinator.connection_diagnostics.get(
+            self.entity_description.field
+        )
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value
+
+    @property
+    def available(self) -> bool:
+        return self._value() is not None
+
+    @property
+    def native_value(self) -> float | int | None:
+        return self._value()
+
+
+class SwidgetAutomationsSensor(SwidgetEntity, SensorEntity):
+    """Device-local schedules/rules snapshot, read-only.
+
+    The firmware runs its own automations; this surfaces the snapshot
+    (count as state, full lists as attributes) for visibility. Disabled
+    by default because most users use HA automations instead.
+    """
+
+    _attr_name = "Automations"
+    _attr_icon = "mdi:robot"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: SwidgetDataUpdateCoordinator) -> None:
+        """Initialize the automations sensor."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device.mac_address}_automations"
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.automations is not None
+
+    @property
+    def native_value(self) -> int | None:
+        automations = self.coordinator.automations
+        if automations is None:
+            return None
+        schedules = automations.get("schedules")
+        rules = automations.get("rules")
+        count = 0
+        if isinstance(schedules, list):
+            count += len(schedules)
+        if isinstance(rules, list):
+            count += len(rules)
+        return count
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object] | None:
+        automations = self.coordinator.automations
+        if automations is None:
+            return None
+        return {
+            "schedules": automations.get("schedules", []),
+            "rules": automations.get("rules", []),
+        }
+
+
+class SwidgetInsertSelfDiagSensor(SwidgetEntity, SensorEntity):
+    """Insert self-diagnostic error code from ``insert.errors``."""
+
+    _attr_name = "Insert self-diagnostic"
+    _attr_icon = "mdi:stethoscope"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: SwidgetDataUpdateCoordinator) -> None:
+        """Initialize the insert self-diagnostic sensor."""
+        super().__init__(coordinator)
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}_insert_self_diag"
+        )
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.insert_self_diag is not None
+
+    @property
+    def native_value(self) -> int | None:
+        return self.coordinator.insert_self_diag
+
+
+class SwidgetHostErrorSensor(SwidgetEntity, SensorEntity):
+    """Summary-level host error code (``host.error``)."""
+
+    _attr_name = "Host error"
+    _attr_icon = "mdi:alert-circle-outline"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: SwidgetDataUpdateCoordinator) -> None:
+        """Initialize the host-error sensor."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device.mac_address}_host_error"
+
+    def _error(self) -> int | None:
+        host = self.coordinator.device.assemblies.get("host")
+        if host is None or host.error is None:
+            return None
+        try:
+            return int(host.error)
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def available(self) -> bool:
+        return self._error() is not None
+
+    @property
+    def native_value(self) -> int | None:
+        return self._error()
+
+
+class SwidgetFanInfoSensor(SwidgetEntity, SensorEntity):
+    """Summary-level fan extras (``maxCFM`` / model code), diagnostic."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(
+        self,
+        coordinator: SwidgetDataUpdateCoordinator,
+        component_id: str,
+        key: str,
+        name: str,
+    ) -> None:
+        """Initialize a fan info sensor."""
+        super().__init__(coordinator)
+        self._component_id = component_id
+        self._key = key
+        self._attr_name = name
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}_host_{component_id}_{key}"
+        )
+        if key == "max_cfm":
+            self._attr_icon = "mdi:speedometer"
+            self._attr_native_unit_of_measurement = (
+                UnitOfVolumeFlowRate.CUBIC_FEET_PER_MINUTE
+            )
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+        else:
+            self._attr_icon = "mdi:identifier"
+
+    def _value(self) -> float | int | str | None:
+        try:
+            component = (
+                self.coordinator.device.assemblies["host"]
+                .components[self._component_id]
+            )
+        except (KeyError, AttributeError):
+            return None
+        if self._key == "max_cfm":
+            value = getattr(component, "max_cfm", None)
+        else:
+            value = getattr(component, "model_code", None)
+        return value if isinstance(value, (int, float, str)) else None
+
+    @property
+    def available(self) -> bool:
+        return self._value() is not None
+
+    @property
+    def native_value(self) -> float | int | str | None:
+        return self._value()
+
+
+class SwidgetConfigValueSensor(SwidgetEntity, SensorEntity):
+    """Read-only numeric ``device_config`` leaf (diagnostic)."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(
+        self,
+        coordinator: SwidgetDataUpdateCoordinator,
+        path: tuple[str, ...],
+        name: str,
+        uid_suffix: str,
+        icon: str,
+    ) -> None:
+        """Initialize a read-only config-value sensor."""
+        super().__init__(coordinator)
+        self._path = path
+        self._attr_name = name
+        self._attr_icon = icon
+        component_id = (
+            path[2]
+            if len(path) > 2 and path[0] == "host" and path[1] == "components"
+            else None
+        )
+        suffix = f"_{component_id}" if component_id else ""
+        self._attr_unique_id = (
+            f"{coordinator.device.mac_address}_{uid_suffix}{suffix}"
+        )
+
+    def _value(self) -> float | int | str | None:
+        value = get_config_path(
+            self.coordinator.device.device_config.config, self._path
+        )
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        return value
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._value() is not None
+
+    @property
+    def native_value(self) -> float | int | str | None:
+        return self._value()
 
 
 class SwidgetTimerLevelSensor(SwidgetEntity, SensorEntity):

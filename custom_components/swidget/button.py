@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import aiohttp
+
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
@@ -47,6 +49,14 @@ async def async_setup_entry(
                 entities.append(
                     SwidgetFilterResetButton(coordinator, component_id)
                 )
+
+    # Device-management buttons from the firmware's /api/v1/reset and
+    # /local/identify endpoints. Factory reset is deliberately
+    # registry-disabled: it wipes the device and should need a manual
+    # enable first.
+    entities.append(SwidgetRestartButton(coordinator))
+    entities.append(SwidgetIdentifyButton(coordinator))
+    entities.append(SwidgetFactoryResetButton(coordinator))
 
     async_add_entities(entities)
 
@@ -116,3 +126,73 @@ class SwidgetFilterResetButton(SwidgetEntity, ButtonEntity):
             command={"clean": True},
         )
         await self.coordinator.async_request_refresh()
+
+
+class SwidgetRestartButton(SwidgetEntity, ButtonEntity):
+    """Reboot the device (``POST /api/v1/reset``)."""
+
+    _attr_name = "Restart"
+    _attr_icon = "mdi:restart"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: SwidgetDataUpdateCoordinator) -> None:
+        """Initialize the restart button."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device.mac_address}_restart"
+
+    async def async_press(self) -> None:
+        """Ask the device to reboot.
+
+        A successful reboot can close the TCP connection before the
+        response arrives, so a connection drop is not a failure here.
+        """
+        try:
+            await self.coordinator.async_device_request(
+                "POST", "api/v1/reset", json_payload={}
+            )
+        except (aiohttp.ClientConnectionError, TimeoutError):
+            pass
+
+
+class SwidgetIdentifyButton(SwidgetEntity, ButtonEntity):
+    """Flash/identify the device (``GET /local/identify``)."""
+
+    _attr_name = "Identify"
+    _attr_icon = "mdi:crosshairs-gps"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: SwidgetDataUpdateCoordinator) -> None:
+        """Initialize the identify button."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device.mac_address}_identify"
+
+    async def async_press(self) -> None:
+        """Trigger the device's identify indication."""
+        await self.coordinator.async_device_request("GET", "local/identify")
+
+
+class SwidgetFactoryResetButton(SwidgetEntity, ButtonEntity):
+    """Factory-reset the device (``DELETE /api/v1/reset``).
+
+    Registry-disabled by default; enabling it is an explicit choice
+    because there is no confirmation step for a button press.
+    """
+
+    _attr_name = "Factory reset"
+    _attr_icon = "mdi:delete-forever"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: SwidgetDataUpdateCoordinator) -> None:
+        """Initialize the factory-reset button."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device.mac_address}_factory_reset"
+
+    async def async_press(self) -> None:
+        """Ask the device to erase its configuration."""
+        try:
+            await self.coordinator.async_device_request(
+                "DELETE", "api/v1/reset", json_payload={}
+            )
+        except (aiohttp.ClientConnectionError, TimeoutError):
+            pass

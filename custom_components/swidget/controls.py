@@ -79,6 +79,8 @@ def _control_slots(device: Any) -> list[str]:
     if host_has("mode"):
         slots.append("fan_mode")
         slots.append("fan_speed")
+    if host_has("dutyCycle"):
+        slots.append("fan_duty_cycle")
     if host_has("boost"):
         slots.append("boost")
         slots.append("boost_duration")

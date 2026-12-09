@@ -8,6 +8,7 @@ import logging
 import time
 from typing import Any
 
+import aiohttp
 from swidget import SwidgetDevice
 from swidget.exceptions import SwidgetException
 
@@ -25,6 +26,12 @@ FALLBACK_POLL_INTERVAL = timedelta(seconds=30)
 # — is the cheap, eventually-consistent net: any corruption heals
 # itself within one tick.
 DEVICE_CONFIG_REFRESH_INTERVAL_SEC = 5 * 60
+
+# State fields the SDK drops (connection.diagnostics, insert.errors) and
+# the device-local automations snapshot are fetched on their own slow
+# cadence. They are diagnostic signals, not control-loop state, so the
+# extra HTTP reads every few minutes are cheaper than widening the SDK.
+EXTRAS_REFRESH_INTERVAL_SEC = 5 * 60
 
 # Fan boost has no stored duration in firmware — every boost request
 # carries its own ``minutes`` (a uint8, so 255 is the ceiling). The
@@ -108,6 +115,13 @@ class SwidgetDataUpdateCoordinator(DataUpdateCoordinator[None]):
         # Initialise to "now" so we don't issue an immediate redundant
         # device_config refresh — entry setup already pulled it via HTTP.
         self._device_config_last_refresh: float = time.monotonic()
+        # Slow-moving extras the SDK doesn't retain: Wi-Fi diagnostics,
+        # insert self-diagnostic code and the device-local automations
+        # snapshot. Fetched on EXTRAS_REFRESH_INTERVAL_SEC.
+        self.connection_diagnostics: dict[str, Any] = {}
+        self.insert_self_diag: int | None = None
+        self.automations: dict[str, Any] | None = None
+        self._extras_last_refresh: float = 0.0
         super().__init__(
             hass,
             _LOGGER,
@@ -140,6 +154,72 @@ class SwidgetDataUpdateCoordinator(DataUpdateCoordinator[None]):
                 # update — state is the priority signal; the cache will
                 # try again next tick.
                 _LOGGER.warning("device_config refresh failed: %s", err)
+        if now - self._extras_last_refresh >= EXTRAS_REFRESH_INTERVAL_SEC:
+            await self._async_refresh_extras()
+            self._extras_last_refresh = now
+
+    async def _async_refresh_extras(self) -> None:
+        """Fetch diagnostics and automations the SDK does not retain.
+
+        ``SwidgetDevice.process_state`` only keeps ``connection.rssi``,
+        so read the raw state once here for the rest of the Wi-Fi
+        diagnostics (SNR, ping, packet loss) and the insert self-test
+        code. ``/api/v1/automations`` is a separate endpoint the SDK
+        never calls. Both are best-effort: an old firmware without the
+        endpoint, or a transient error, must not fail the coordinator
+        update — the entities simply stay unavailable.
+        """
+        try:
+            state = await self.device.make_http_request("GET", "state")
+        except (SwidgetException, aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("diagnostics refresh failed: %s", err)
+        else:
+            connection = state.get("connection")
+            if isinstance(connection, dict):
+                diagnostics = connection.get("diagnostics")
+                if isinstance(diagnostics, dict):
+                    self.connection_diagnostics = diagnostics
+            insert = state.get("insert")
+            if isinstance(insert, dict):
+                errors = insert.get("errors")
+                if isinstance(errors, dict) and "self_diag" in errors:
+                    try:
+                        self.insert_self_diag = int(errors["self_diag"])
+                    except (TypeError, ValueError):
+                        self.insert_self_diag = None
+
+        try:
+            automations = await self.device.make_http_request("GET", "automations")
+        except (SwidgetException, aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("automations refresh failed: %s", err)
+            self.automations = None
+        else:
+            self.automations = automations if isinstance(automations, dict) else None
+
+    async def async_device_request(
+        self, method: str, path: str, json_payload: dict | None = None
+    ) -> dict:
+        """Call a device URL outside the SDK's ``/api/v1`` GET/POST helpers.
+
+        The SDK's ``make_http_request`` hardcodes the ``/api/v1`` prefix
+        and only allows GET/POST. Two firmware features need more:
+        ``DELETE /api/v1/reset`` (factory reset) and ``/local/identify``.
+        Reuse the device's authenticated aiohttp session so the same
+        TLS/header handling applies.
+        """
+        device = self.device
+        url = f"{device.uri_scheme}://{device.ip_address}/{path.lstrip('/')}"
+        async with device._session.request(  # noqa: SLF001 - SDK owns the session
+            method=method,
+            url=url,
+            json=json_payload,
+            ssl=device.verify_ssl if device.use_https else False,
+        ) as response:
+            response.raise_for_status()
+            if response.content_length == 0:
+                return {}
+            body = await response.json()
+            return body if isinstance(body, dict) else {}
 
     async def async_apply_device_config(self, updates: dict) -> None:
         """Write a sparse config update and re-read until the device settles.
